@@ -3,7 +3,9 @@ import { errors } from '@strapi/utils';
 
 import type accessService from '../services/access';
 import type restoreService from '../services/restore';
+import { withoutNestedLabels } from '../services/serializer';
 import type { RelationRef } from '../services/serializer';
+import type deletedService from '../services/deleted';
 import { VERSION_UID } from '../services/snapshot';
 
 /**
@@ -63,7 +65,7 @@ const version = ({ strapi }: { strapi: Core.Strapi }) => ({
       strapi.db.query(VERSION_UID).findMany({
         select: LIST_FIELDS,
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: { id: 'desc' },
         limit,
         offset,
       }),
@@ -77,6 +79,23 @@ const version = ({ strapi }: { strapi: Core.Strapi }) => ({
       ),
       meta: { page: Number(page) || 1, pageSize: limit, total },
     };
+  },
+
+  /** Deleted entries this person could bring back, newest first. */
+  async deleted(ctx: any) {
+    const { userAbility } = ctx.state;
+    const service: ReturnType<typeof deletedService> = strapi.plugin('rewind').service('deleted');
+
+    const shown = [];
+    for (const entry of await service.list()) {
+      const read = await accessTo(strapi).check(entry, 'read', userAbility);
+      if (!read.allowed) continue;
+      const create = await accessTo(strapi).check(entry, 'create', userAbility);
+      if (!create.allowed) continue;
+      const [titled] = await accessTo(strapi).withoutPrivateTitles([entry], userAbility);
+      shown.push(titled);
+    }
+    ctx.body = { data: await withUserNames(strapi, shown) };
   },
 
   async findOne(ctx: any) {
@@ -93,7 +112,9 @@ const version = ({ strapi }: { strapi: Core.Strapi }) => ({
 
     const visible = {
       ...titled,
-      data: omitKeys(row.data, forbidden),
+      // Without the names of what sections link to: those follow permissions of
+      // their own, and the ids are all this answer promises.
+      data: withoutNestedLabels(omitKeys(row.data, forbidden)),
       relations: Object.fromEntries(
         Object.entries(omitKeys(row.relations, forbidden)).map(([name, refs]) => [
           name,
@@ -144,7 +165,15 @@ const version = ({ strapi }: { strapi: Core.Strapi }) => ({
     try {
       const preview = await restorer(strapi).preview(row.id);
       await accessTo(strapi).restorableFields(row, preview, ctx.state.userAbility);
-      ctx.body = { data: preview };
+      const named = (refs: RelationRef[]) =>
+        accessTo(strapi).withoutPrivateLabels(refs, ctx.state.userAbility);
+      ctx.body = {
+        data: {
+          ...preview,
+          brokenRelations: named(preview.brokenRelations),
+          missingMedia: named(preview.missingMedia),
+        },
+      };
     } catch (error) {
       // Thrown on, Strapi would answer "Forbidden" and drop the reason.
       if (error instanceof errors.ForbiddenError) return ctx.forbidden(error.message);

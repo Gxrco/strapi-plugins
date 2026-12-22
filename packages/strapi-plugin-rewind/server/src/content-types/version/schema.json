@@ -59,7 +59,17 @@
     },
     "origin": {
       "type": "enumeration",
-      "enum": ["create", "update", "clone", "publish", "unpublish", "discardDraft", "restore"],
+      "enum": [
+        "create",
+        "update",
+        "clone",
+        "publish",
+        "unpublish",
+        "discardDraft",
+        "restore",
+        "delete",
+        "baseline"
+      ],
       "required": true
     },
     "pinned": {

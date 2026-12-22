@@ -102,7 +102,7 @@ describe('prune', () => {
   it('never deletes an anchor, however old', async () => {
     await seedVersion(500, 'publish');
     await seedVersion(500, 'discardDraft');
-    await seedVersion(500, 'update');
+    await seedVersion(501, 'update');
 
     await retention().prune(NOW);
 
@@ -195,11 +195,12 @@ describe('pin', () => {
 
   it('hands a version back to prune when it is unpinned again', async () => {
     const version = await seedVersion(500, 'update', { pinned: true });
+    const newest = await seedVersion(1);
 
     await pin().set(version.id, false);
     await retention().prune(NOW);
 
-    expect(await remaining()).toHaveLength(0);
+    expect((await remaining()).map((row: any) => row.id)).toEqual([newest.id]);
   });
 
   it('reports the state it left the row in', async () => {

@@ -1,5 +1,6 @@
 import access from './access';
 import activity from './activity';
+import deleted from './deleted';
 import diff from './diff';
 import lock from './lock';
 import pin from './pin';
@@ -13,6 +14,7 @@ export default {
   snapshot,
   restore,
   diff,
+  deleted,
   retention,
   lock,
   pin,

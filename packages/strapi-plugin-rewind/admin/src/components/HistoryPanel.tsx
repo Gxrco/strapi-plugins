@@ -1,11 +1,10 @@
 import * as React from 'react';
 
-import { useFetchClient } from '@strapi/admin/strapi-admin';
+import { useFetchClient, useForm } from '@strapi/admin/strapi-admin';
 import {
   Badge,
   Box,
   Button,
-  Dialog,
   Divider,
   Flex,
   IconButton,
@@ -17,9 +16,10 @@ import { Pin } from '@strapi/icons';
 
 import { ChangesDialog, type VersionDiff } from './ChangesDialog';
 
-import type { RelationRef } from '../diffRegistry';
+import { RestoreDialog, type RestorePreview } from './RestoreDialog';
 
 import { PLUGIN_ID } from '../pluginId';
+import { useFormatWhen, useText } from '../text';
 
 interface VersionRow {
   id: number;
@@ -33,79 +33,32 @@ interface VersionRow {
   user: { id: number; name: string } | null;
 }
 
-interface RestorePreview {
-  fieldsToRestore: string[];
-  fieldsKeptAsIs: string[];
-  fieldsDropped: string[];
-  crossLocaleFields: string[];
-  unsupportedFields: string[];
-  brokenRelations: RelationRef[];
-  missingMedia: RelationRef[];
-  affectedLocales: string[];
-}
-
 /**
- * The warning about targets a restore cannot bring back.
+ * The origins that have a name in the panel.
  *
- * Named where the version recorded a name, because "2 linked items no longer
- * exist" leaves an editor with no way to find out which two - the answer is
- * precisely what deletion took away. Versions written before Rewind stored
- * names fall back to the count.
+ * The names say what happened to the document, not what the plugin did.
+ * "Replaced by restore" in particular: that version holds the state a restore
+ * was about to overwrite, so it is the undo point for that restore.
  */
-const missingTargets = (preview: RestorePreview): string => {
-  const refs = [...preview.brokenRelations, ...preview.missingMedia];
-  const named = refs.map((ref) => ref.label).filter(Boolean) as string[];
-  const items = `${refs.length} linked item${refs.length === 1 ? '' : 's'}`;
-
-  if (named.length === 0) return `${items} no longer exist and will be left out.`;
-
-  const unnamed = refs.length - named.length;
-  const list = unnamed ? `${named.join(', ')} and ${unnamed} more` : named.join(', ');
-  return `${list} no longer exist${refs.length === 1 ? 's' : ''} and will be left out.`;
-};
-
-/**
- * What each origin is called in the panel.
- *
- * These name what happened to the document, not what the plugin did. "Replaced
- * by restore" in particular: that version holds the state a restore was about
- * to overwrite, so it is the undo point for that restore - "Before restore"
- * read as a moment in time rather than a state you can go back to.
- */
-const ORIGIN_LABEL: Record<string, string> = {
-  create: 'Created',
-  update: 'Edited',
-  clone: 'Cloned',
-  publish: 'Published',
-  unpublish: 'Unpublished',
-  discardDraft: 'Draft discarded',
-  restore: 'Replaced by restore',
-};
+const ORIGINS = [
+  'create',
+  'update',
+  'clone',
+  'publish',
+  'unpublish',
+  'discardDraft',
+  'restore',
+  'delete',
+  'baseline',
+] as const;
 
 /**
  * Anchors are shown in a stronger colour: they are the points an editor
  * navigates by, and the ones that survive both deduplication and thinning.
  */
-const ANCHOR_ORIGINS = new Set(['publish', 'unpublish', 'discardDraft', 'restore']);
+const ANCHOR_ORIGINS = new Set(['publish', 'unpublish', 'discardDraft', 'restore', 'delete']);
 
 const PAGE_SIZE = 10;
-
-/**
- * How a version reads when it is named rather than shown as a row - in the
- * comparison dropdown, and as the fixed end of that comparison.
- */
-const describe = (version: { origin: string; createdAt: string }): string =>
-  `${ORIGIN_LABEL[version.origin] ?? version.origin} · ${formatWhen(version.createdAt)}`;
-
-const formatWhen = (iso: string): string => {
-  const date = new Date(iso);
-  const minutes = Math.round((Date.now() - date.getTime()) / 60_000);
-
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 60 * 24) return `${Math.round(minutes / 60)} h ago`;
-  return date.toLocaleString();
-};
 
 const PanelContent = ({
   model,
@@ -123,6 +76,18 @@ const PanelContent = ({
   updatedAt?: string;
 }) => {
   const { get, post, put } = useFetchClient();
+  const text = useText();
+  const formatWhen = useFormatWhen();
+  /** A restore reloads the page, which would throw away what is being typed. */
+  const hasUnsavedChanges = useForm('RewindHistoryPanel', (form) => form.modified, false) ?? false;
+
+  const originName = (origin: string): string => {
+    const known = ORIGINS.find((name) => name === origin);
+    return known ? text(`origin.${known}`) : origin;
+  };
+  /** How a version reads when it is named rather than shown as a row. */
+  const describe = (version: { origin: string; createdAt: string }): string =>
+    `${originName(version.origin)} · ${formatWhen(version.createdAt)}`;
 
   const [versions, setVersions] = React.useState<VersionRow[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -143,6 +108,7 @@ const PanelContent = ({
   const [changes, setChanges] = React.useState<VersionDiff | null>(null);
   const [changesLoading, setChangesLoading] = React.useState(false);
 
+  const loadFailed = text('error.load');
   const load = React.useCallback(
     async (nextPage: number) => {
       setLoading(true);
@@ -163,12 +129,12 @@ const PanelContent = ({
         setTotal(data.meta.total);
         setPage(nextPage);
       } catch {
-        setError('Could not load the history for this document.');
+        setError(loadFailed);
       } finally {
         setLoading(false);
       }
     },
-    [get, model, documentId]
+    [get, model, documentId, loadFailed]
   );
 
   React.useEffect(() => {
@@ -221,7 +187,7 @@ const PanelContent = ({
       setVersions((rows) =>
         rows.map((row) => (row.id === version.id ? { ...row, pinned: !pinned } : row))
       );
-      setError(pinned ? 'Could not pin that version.' : 'Could not unpin that version.');
+      setError(text(pinned ? 'error.pin' : 'error.unpin'));
     }
   };
 
@@ -234,11 +200,7 @@ const PanelContent = ({
     } catch (cause) {
       // "You may not edit: notes" helps; a made-up reason would not.
       const refusal = cause as { status?: number; message?: string };
-      setError(
-        refusal.status === 403 && refusal.message
-          ? refusal.message
-          : 'Could not work out what restoring this version would change.'
-      );
+      setError(refusal.status === 403 && refusal.message ? refusal.message : text('error.preview'));
     }
   };
 
@@ -250,8 +212,10 @@ const PanelContent = ({
       // The edit view holds the old values in its own form state, so the
       // document has to be re-read rather than merely re-rendered.
       window.location.reload();
-    } catch {
-      setError('The restore failed. Nothing was changed.');
+    } catch (cause) {
+      // Strapi says what stands in the way, and only the editor can fix it.
+      const reason = (cause as { message?: string }).message;
+      setError(text('error.restore', { reason: reason ?? text('error.unknown') }));
       setRestoring(false);
       setPending(null);
     }
@@ -260,7 +224,7 @@ const PanelContent = ({
   if (loading && versions.length === 0) {
     return (
       <Flex justifyContent="center" padding={4}>
-        <Loader small>Loading history</Loader>
+        <Loader small>{text('panel.loading')}</Loader>
       </Flex>
     );
   }
@@ -276,13 +240,18 @@ const PanelContent = ({
   if (versions.length === 0) {
     return (
       <Typography variant="pi" textColor="neutral600">
-        No versions yet. The next time this document is saved, a version will appear here.
+        {text('panel.empty')}
       </Typography>
     );
   }
 
   return (
     <Flex direction="column" alignItems="stretch" gap={2} width="100%">
+      {hasUnsavedChanges ? (
+        <Typography variant="pi" textColor="neutral600">
+          {text('panel.unsaved')}
+        </Typography>
+      ) : null}
       {versions.map((version) => (
         <Box key={version.id} paddingBottom={2}>
           <Flex justifyContent="space-between" alignItems="center" gap={2}>
@@ -297,7 +266,7 @@ const PanelContent = ({
                   backgroundColor={ANCHOR_ORIGINS.has(version.origin) ? 'primary100' : 'neutral150'}
                   textColor={ANCHOR_ORIGINS.has(version.origin) ? 'primary600' : 'neutral600'}
                 >
-                  {ORIGIN_LABEL[version.origin] ?? version.origin}
+                  {originName(version.origin)}
                 </Badge>
                 {version.locale ? (
                   <Typography variant="pi" textColor="neutral500">
@@ -329,27 +298,30 @@ const PanelContent = ({
               */}
               {version.pinned ? (
                 <Typography variant="pi" textColor="primary600" fontWeight="bold">
-                  Pinned
+                  {text('panel.pinned')}
                 </Typography>
               ) : null}
-              <TextButton onClick={() => showChanges(version)}>What changed</TextButton>
+              <TextButton onClick={() => showChanges(version)}>
+                {text('panel.whatChanged')}
+              </TextButton>
             </Flex>
 
             <Flex shrink={0} gap={1} alignItems="center">
               <IconButton
                 size="S"
                 variant="ghost"
-                label={
-                  version.pinned
-                    ? 'Unpin this version, so tidying up can remove it'
-                    : 'Pin this version, so tidying up never removes it'
-                }
+                label={text(version.pinned ? 'panel.unpin' : 'panel.pin')}
                 onClick={() => togglePin(version)}
               >
                 <Pin fill={version.pinned ? 'primary600' : 'neutral500'} />
               </IconButton>
-              <Button size="S" variant="tertiary" onClick={() => askToRestore(version)}>
-                Restore
+              <Button
+                size="S"
+                variant="tertiary"
+                disabled={hasUnsavedChanges}
+                onClick={() => askToRestore(version)}
+              >
+                {text('panel.restore')}
               </Button>
             </Flex>
           </Flex>
@@ -361,7 +333,7 @@ const PanelContent = ({
 
       {versions.length < total ? (
         <Button size="S" variant="tertiary" loading={loading} onClick={() => load(page + 1)}>
-          Show older versions
+          {text('panel.older')}
         </Button>
       ) : null}
 
@@ -386,59 +358,14 @@ const PanelContent = ({
         />
       ) : null}
 
-      <Dialog.Root open={pending !== null} onOpenChange={() => setPending(null)}>
-        <Dialog.Content>
-          <Dialog.Header>Restore this version?</Dialog.Header>
-          <Dialog.Body>
-            <Flex direction="column" alignItems="flex-start" gap={2}>
-              <Typography>
-                The current draft is saved as a version first, so this can be undone. The published
-                version is not touched.
-              </Typography>
-
-              {pending?.preview.crossLocaleFields.length ? (
-                <Typography textColor="danger600">
-                  {pending.preview.crossLocaleFields.join(', ')}{' '}
-                  {pending.preview.crossLocaleFields.length === 1 ? 'is' : 'are'} not translated per
-                  locale, so restoring{' '}
-                  {pending.preview.crossLocaleFields.length === 1 ? 'it' : 'them'} changes{' '}
-                  {pending.preview.affectedLocales.length} locales at once:{' '}
-                  {pending.preview.affectedLocales.join(', ')}.
-                </Typography>
-              ) : null}
-
-              {pending?.preview.fieldsKeptAsIs.length ? (
-                <Typography variant="pi" textColor="neutral600">
-                  Added since this version and left untouched:{' '}
-                  {pending.preview.fieldsKeptAsIs.join(', ')}.
-                </Typography>
-              ) : null}
-
-              {pending?.preview.fieldsDropped.length ? (
-                <Typography variant="pi" textColor="neutral600">
-                  No longer in the model and skipped: {pending.preview.fieldsDropped.join(', ')}.
-                </Typography>
-              ) : null}
-
-              {pending?.preview.brokenRelations.length || pending?.preview.missingMedia.length ? (
-                <Typography variant="pi" textColor="warning600">
-                  {missingTargets(pending.preview)}
-                </Typography>
-              ) : null}
-            </Flex>
-          </Dialog.Body>
-          <Dialog.Footer>
-            <Dialog.Cancel>
-              <Button variant="tertiary" disabled={restoring}>
-                Cancel
-              </Button>
-            </Dialog.Cancel>
-            <Button onClick={confirmRestore} loading={restoring}>
-              Restore
-            </Button>
-          </Dialog.Footer>
-        </Dialog.Content>
-      </Dialog.Root>
+      <RestoreDialog
+        preview={pending?.preview ?? null}
+        title={text('confirm.title')}
+        confirmLabel={text('panel.restore')}
+        loading={restoring}
+        onCancel={() => setPending(null)}
+        onConfirm={confirmRestore}
+      />
     </Flex>
   );
 };
@@ -458,10 +385,12 @@ export const HistoryPanel = ({
   documentId?: string;
   document?: { updatedAt?: string };
 }) => {
+  // Strapi renders this as a component, so it may use hooks like one.
+  const text = useText();
   if (!documentId) return null;
 
   return {
-    title: 'History',
+    title: text('panel.title'),
     content: <PanelContent model={model} documentId={documentId} updatedAt={document?.updatedAt} />,
   };
 };

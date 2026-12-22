@@ -34,6 +34,12 @@ export default {
     },
     {
       method: 'GET',
+      path: '/deleted',
+      handler: 'version.deleted',
+      config: { policies: ['admin::isAuthenticatedAdmin'] },
+    },
+    {
+      method: 'GET',
       path: '/versions/:id',
       handler: 'version.findOne',
       config: { policies: ['admin::isAuthenticatedAdmin'] },

@@ -1,5 +1,6 @@
 import type { Core } from '@strapi/strapi';
 
+import { hashable, isUnversioned, LABEL_KEY, MEDIA_UID, withoutNestedLabels } from './serializer';
 import type { RelationRef } from './serializer';
 import { VERSION_UID } from './snapshot';
 import {
@@ -9,11 +10,28 @@ import {
   normaliseText,
   type DiffSpan,
 } from '../utils/textDiff';
+import { createFieldLabels } from '../utils/fieldLabels';
+import { pairItems } from '../utils/pairItems';
 
 export type ChangeKind = 'added' | 'removed' | 'changed';
 
+/** One section of a dynamic zone, or one entry of a repeatable component. */
+export interface ItemChange {
+  kind: ChangeKind | 'moved';
+  component: string;
+  /** What the component is called in the admin panel. */
+  name: string;
+  /** The first text in it, which is how an editor tells two of them apart. */
+  title: string | null;
+  /** It changed and also swapped places with others. */
+  moved: boolean;
+  changes: FieldChange[];
+}
+
 export interface FieldChange {
   field: string;
+  /** What the Content Manager calls the field, when somebody renamed it. */
+  label?: string;
   /** The attribute's type in the live model, or 'unknown' if it is gone. */
   type: string;
   /**
@@ -31,6 +49,8 @@ export interface FieldChange {
   /** Relations and media - what was linked and unlinked. */
   linked?: RelationRef[];
   unlinked?: RelationRef[];
+  /** Components and dynamic zones - what happened to each entry in them. */
+  items?: ItemChange[];
 }
 
 export interface VersionDiff {
@@ -55,7 +75,6 @@ const SCALAR_TYPES = new Set([
   'enumeration',
   'uid',
   'email',
-  'password',
 ]);
 
 /** Fields whose value is prose worth diffing word by word rather than showing whole. */
@@ -65,8 +84,6 @@ const isProse = (type: string, value: unknown): boolean =>
   type === 'blocks' ||
   type === 'json' ||
   type === 'customField' ||
-  type === 'component' ||
-  type === 'dynamiczone' ||
   (type === 'string' && typeof value === 'string' && value.length > 80);
 
 const refKey = (ref: RelationRef): string => `${ref.targetUid}:${ref.documentId ?? ref.id}`;
@@ -99,6 +116,161 @@ const diff = ({ strapi }: { strapi: Core.Strapi }) => {
       limit: 1,
     });
     return earlier ?? null;
+  };
+
+  const labelsFor = createFieldLabels(strapi);
+
+  /** A component as it is now or, once it is gone, as it was in the version. */
+  const componentModel = (uid: string, schemas: any[]): Record<string, any> =>
+    (strapi.components as any)[uid]?.attributes ??
+    schemas.map((schema) => schema?.components?.[uid]).find(Boolean) ??
+    {};
+
+  const linksOf = (value: unknown, attribute: any): RelationRef[] =>
+    (Array.isArray(value) ? value : [value]).filter(Boolean).map((entry: any) => ({
+      ...(attribute.type === 'media' ? { id: entry.id } : { documentId: entry.documentId }),
+      targetUid: attribute.type === 'media' ? MEDIA_UID : attribute.target,
+      ...(entry[LABEL_KEY] ? { label: entry[LABEL_KEY] } : {}),
+    }));
+
+  const compareLinks = (before: RelationRef[], after: RelationRef[]) => {
+    const [beforeKeys, afterKeys] = [new Set(before.map(refKey)), new Set(after.map(refKey))];
+    return {
+      linked: after.filter((ref) => !beforeKeys.has(refKey(ref))),
+      unlinked: before.filter((ref) => !afterKeys.has(refKey(ref))),
+    };
+  };
+
+  const titleOf = (entry: any, attributes: Record<string, any>): string | null => {
+    for (const [name, attribute] of Object.entries(attributes)) {
+      const value = entry?.[name];
+      if (
+        ['string', 'text'].includes(attribute.type) &&
+        typeof value === 'string' &&
+        value.trim()
+      ) {
+        return value.trim().slice(0, 80);
+      }
+    }
+    return null;
+  };
+
+  const compareItems = async (
+    before: unknown,
+    after: unknown,
+    attribute: any,
+    schemas: any[]
+  ): Promise<ItemChange[]> => {
+    const listOf = (value: unknown) =>
+      (Array.isArray(value) ? value : [value]).filter(Boolean) as Record<string, unknown>[];
+    const uidOf = (entry: any): string => entry.__component ?? attribute.component;
+    const likeness = (a: any, b: any): number => {
+      const names = Object.keys({ ...a, ...b }).filter((name) => (a[name] ?? b[name]) != null);
+      return names.length
+        ? names.filter((name) => hashable(a[name]) === hashable(b[name])).length / names.length
+        : 1;
+    };
+
+    const items: ItemChange[] = [];
+    for (const pair of pairItems(listOf(before), listOf(after), uidOf, hashable, likeness)) {
+      const uid = uidOf(pair.after ?? pair.before);
+      const attributes = componentModel(uid, schemas);
+      const changes =
+        pair.before && pair.after
+          ? await compareFields(pair.before, pair.after, attributes, uid, schemas)
+          : [];
+      if (pair.before && pair.after && changes.length === 0 && !pair.moved) continue;
+
+      items.push({
+        kind: !pair.before
+          ? 'added'
+          : !pair.after
+            ? 'removed'
+            : changes.length > 0
+              ? 'changed'
+              : 'moved',
+        component: uid,
+        name: (strapi.components as any)[uid]?.info?.displayName ?? uid,
+        title: titleOf(pair.after ?? pair.before, attributes),
+        moved: pair.moved,
+        changes,
+      });
+    }
+    return items;
+  };
+
+  /**
+   * Compares two sets of fields: a whole document, or one section of it.
+   *
+   * The same rules all the way down, so an image swapped inside a section reads
+   * exactly like an image swapped on the document.
+   */
+  const compareFields = async (
+    fromData: Record<string, unknown>,
+    toData: Record<string, unknown>,
+    attributes: Record<string, any>,
+    uid: string,
+    schemas: any[]
+  ): Promise<FieldChange[]> => {
+    const labels = await labelsFor(uid);
+    const changes: FieldChange[] = [];
+
+    for (const field of new Set([...Object.keys(fromData), ...Object.keys(toData)])) {
+      if (field === '__component' || field === 'id') continue;
+      const attribute = attributes?.[field];
+      // Versions from before these were left out may still hold them.
+      if (attribute && isUnversioned(attribute)) continue;
+
+      const before = fromData[field];
+      const after = toData[field];
+      if (hashable(before) === hashable(after)) continue;
+
+      const type: string = attribute?.type ?? 'unknown';
+      const change: FieldChange = {
+        field,
+        ...(labels[field] ? { label: labels[field] } : {}),
+        type,
+        customField: attribute?.customField,
+        kind: before === undefined ? 'added' : after === undefined ? 'removed' : 'changed',
+      };
+
+      if (type === 'component' || type === 'dynamiczone') {
+        const items = await compareItems(before, after, attribute, schemas);
+        if (items.length > 0) changes.push({ ...change, items });
+        continue;
+      }
+
+      if (type === 'relation' || type === 'media') {
+        const links = compareLinks(linksOf(before, attribute), linksOf(after, attribute));
+        if (links.linked.length || links.unlinked.length) changes.push({ ...change, ...links });
+        continue;
+      }
+
+      const plain = (value: unknown) => withoutNestedLabels(value);
+      if (SCALAR_TYPES.has(type) && !isProse(type, before ?? after)) {
+        changes.push({ ...change, before: plain(before), after: plain(after) });
+        continue;
+      }
+
+      const beforeText = normaliseText(extractText(plain(before)));
+      const afterText = normaliseText(extractText(plain(after)));
+
+      if (beforeText === afterText) {
+        // The readable text is the same, so whatever moved was structure or
+        // formatting. Saying so is more honest than showing an empty diff.
+        changes.push({ ...change, before: undefined, after: undefined });
+        continue;
+      }
+
+      changes.push({
+        ...change,
+        // Collapsed here rather than in the panel: sending an entire article
+        // to highlight one word wastes the payload as well as the reader's
+        // attention.
+        spans: collapseEqualSpans(diffWords(beforeText, afterText)),
+      });
+    }
+    return changes;
   };
 
   return {
@@ -151,62 +323,21 @@ const diff = ({ strapi }: { strapi: Core.Strapi }) => {
       const toRelations = (to.relations ?? {}) as Record<string, RelationRef[]>;
       const fromRelations = (from?.relations ?? {}) as Record<string, RelationRef[]>;
 
-      const changes: FieldChange[] = [];
-
-      for (const field of new Set([...Object.keys(fromData), ...Object.keys(toData)])) {
-        const before = fromData[field];
-        const after = toData[field];
-        if (JSON.stringify(before) === JSON.stringify(after)) continue;
-
-        const type: string = attributes?.[field]?.type ?? 'unknown';
-        const customField: string | undefined = attributes?.[field]?.customField;
-        const kind: ChangeKind =
-          before === undefined ? 'added' : after === undefined ? 'removed' : 'changed';
-
-        if (SCALAR_TYPES.has(type) && !isProse(type, before ?? after)) {
-          changes.push({ field, type, customField, kind, before, after });
-          continue;
-        }
-
-        const beforeText = normaliseText(extractText(before));
-        const afterText = normaliseText(extractText(after));
-
-        if (beforeText === afterText) {
-          // The readable text is the same, so whatever moved was structure or
-          // formatting. Saying so is more honest than showing an empty diff.
-          changes.push({ field, type, customField, kind, before: undefined, after: undefined });
-          continue;
-        }
-
-        changes.push({
-          field,
-          type,
-          customField,
-          kind,
-          // Collapsed here rather than in the panel: sending an entire article
-          // to highlight one word wastes the payload as well as the reader's
-          // attention.
-          spans: collapseEqualSpans(diffWords(beforeText, afterText)),
-        });
-      }
+      const schemas = [to.schemaSnapshot, from?.schemaSnapshot];
+      const changes = await compareFields(fromData, toData, attributes, to.contentType, schemas);
+      const labels = await labelsFor(to.contentType);
 
       for (const field of new Set([...Object.keys(fromRelations), ...Object.keys(toRelations)])) {
-        const before = fromRelations[field] ?? [];
-        const after = toRelations[field] ?? [];
-
-        const beforeKeys = new Set(before.map(refKey));
-        const afterKeys = new Set(after.map(refKey));
-
-        const linked = after.filter((ref) => !beforeKeys.has(refKey(ref)));
-        const unlinked = before.filter((ref) => !afterKeys.has(refKey(ref)));
-        if (linked.length === 0 && unlinked.length === 0) continue;
+        if (attributes?.[field] && isUnversioned(attributes[field])) continue;
+        const links = compareLinks(fromRelations[field] ?? [], toRelations[field] ?? []);
+        if (links.linked.length === 0 && links.unlinked.length === 0) continue;
 
         changes.push({
           field,
+          ...(labels[field] ? { label: labels[field] } : {}),
           type: attributes?.[field]?.type ?? 'relation',
           kind: 'changed',
-          linked,
-          unlinked,
+          ...links,
         });
       }
 

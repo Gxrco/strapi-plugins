@@ -116,9 +116,9 @@ describe('which actions record a version', () => {
     await settle();
 
     const rows = await versions();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].origin).toBe('update');
-    expect((rows[0].data as any).title).toBe('Second');
+    // The history was emptied, so what the edit replaced is kept as well.
+    expect(rows.map((row) => row.origin)).toEqual(['baseline', 'update']);
+    expect((rows[1].data as any).title).toBe('Second');
   });
 
   it('records publish, unpublish and discardDraft', async () => {
@@ -163,9 +163,7 @@ describe('one publish, one version', () => {
     });
     await settle();
 
-    const rows = await versions();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].origin).toBe('publish');
+    expect((await versions()).map((row) => row.origin)).toEqual(['baseline', 'publish']);
   });
 
   it('still records a standalone update as its own version', async () => {
@@ -177,7 +175,7 @@ describe('one publish, one version', () => {
       .update({ documentId: article.documentId, locale: 'en', data: { title: 'Just an edit' } });
     await settle();
 
-    expect(await versions()).toHaveLength(1);
+    expect((await versions()).map((row) => row.origin)).toEqual(['baseline', 'update']);
   });
 });
 

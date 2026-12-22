@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 import type { Core } from '@strapi/strapi';
 
-import { buildDeepPopulate, labelFieldsFor, split, withoutLabels } from './serializer';
+import { buildDeepPopulate, hashable, labelFieldsFor, split, withoutLabels } from './serializer';
 import type { LabelFields } from './serializer';
 import { createLabeller, createMainFieldResolver } from '../utils/versionLabel';
 import type { SnapshotIntent } from '../utils/captureContext';
@@ -24,10 +24,10 @@ export interface WrittenVersion {
  * "the draft I threw away" - so they are never deduplicated away, however
  * little the content changed.
  */
-const ANCHORS = new Set(['publish', 'unpublish', 'discardDraft', 'restore']);
+const ANCHORS = new Set(['publish', 'unpublish', 'discardDraft', 'restore', 'delete']);
 
 const hash = (payload: unknown): string =>
-  createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  createHash('sha256').update(hashable(payload)).digest('hex');
 
 const snapshot = ({ strapi }: { strapi: Core.Strapi }) => {
   const labelFor = createLabeller(strapi);
@@ -73,11 +73,13 @@ const snapshot = ({ strapi }: { strapi: Core.Strapi }) => {
   const readRows = async (
     uid: string,
     relatedDocumentId: string,
-    locales: (string | null)[]
+    requested: (string | string[] | null)[]
   ): Promise<Record<string, unknown>[]> => {
+    // An action can name several locales, or every one of them as "*".
+    const locales = requested.flat().filter(Boolean);
     const localeFilter =
-      isLocalized(uid) && locales.filter(Boolean).length > 0
-        ? { locale: { $in: locales.filter(Boolean) } }
+      isLocalized(uid) && locales.length > 0 && !locales.includes('*')
+        ? { locale: { $in: locales } }
         : {};
 
     return strapi.db.query(uid).findMany({
@@ -107,7 +109,8 @@ const snapshot = ({ strapi }: { strapi: Core.Strapi }) => {
   const lastVersion = async (uid: string, relatedDocumentId: string, locale: string | null) =>
     strapi.db.query(VERSION_UID).findOne({
       where: { contentType: uid, relatedDocumentId, locale },
-      orderBy: { createdAt: 'desc' },
+      // Not by date: two versions can be written within one millisecond.
+      orderBy: { id: 'desc' },
     });
 
   return {
@@ -130,6 +133,18 @@ const snapshot = ({ strapi }: { strapi: Core.Strapi }) => {
     async capture(intent: SnapshotIntent, userId: number | null): Promise<WrittenVersion[]> {
       const written: WrittenVersion[] = [];
       const { uid, relatedDocumentId, locale, origin } = intent;
+
+      // What this edit replaced, if the history does not end with it already:
+      // content older than the plugin, written by a script, or put there by a
+      // restore. Without it that state is gone the moment it is edited.
+      if (intent.prior?.length) {
+        written.push(
+          ...(await this.capture(
+            { ...intent, origin: 'baseline', before: intent.prior, prior: null },
+            null
+          ))
+        );
+      }
 
       // `discardDraft` is the one action whose interesting state is the one it
       // destroyed, so the rows were read before it ran.

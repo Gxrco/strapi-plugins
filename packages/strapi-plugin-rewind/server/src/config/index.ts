@@ -1,7 +1,8 @@
 export default {
   default: {
     /**
-     * Content types to version, by uid. Empty means nothing is tracked.
+     * Content types to version, by uid. Empty means nothing is tracked, and '*'
+     * means every type of the project, including those added later.
      *
      * The default is deliberate. A plugin that silently starts writing a row on
      * every save the moment it is installed is a plugin that gets uninstalled
@@ -12,7 +13,7 @@ export default {
      *     config: { contentTypes: ['api::article.article'] },
      *   }
      */
-    contentTypes: [] as string[],
+    contentTypes: [] as string[] | '*',
 
     /**
      * Whether to version writes that do not come from an editor.
@@ -108,7 +109,7 @@ export default {
       }
     }
 
-    if (contentTypes === undefined) return;
+    if (contentTypes === undefined || contentTypes === '*') return;
 
     if (!Array.isArray(contentTypes) || contentTypes.some((uid) => typeof uid !== 'string')) {
       throw new Error(

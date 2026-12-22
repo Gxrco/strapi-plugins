@@ -96,16 +96,21 @@ describe('selectExpendable', () => {
   });
 
   it('deletes ordinary versions past the hard ceiling even if alone in their week', () => {
-    const ancient = version(daysAgo(400));
-    expect(selectExpendable([ancient], NOW)).toEqual([ancient.id]);
+    const [newest, ancient] = [version(daysAgo(400)), version(daysAgo(420))];
+    expect(selectExpendable([newest, ancient], NOW)).toEqual([ancient.id]);
+  });
+
+  it('keeps the newest version whatever its age, as the only copy left', () => {
+    expect(selectExpendable([version(daysAgo(4000))], NOW)).toEqual([]);
   });
 
   it('respects keepAnchors: false', () => {
     const published = version(daysAgo(400), 'publish');
+    const newest = version(daysAgo(1));
 
-    expect(selectExpendable([published], NOW, { ...DEFAULT_POLICY, keepAnchors: false })).toEqual([
-      published.id,
-    ]);
+    expect(
+      selectExpendable([published, newest], NOW, { ...DEFAULT_POLICY, keepAnchors: false })
+    ).toEqual([published.id]);
   });
 
   it('does not let an anchor stand in for the day it shares', () => {

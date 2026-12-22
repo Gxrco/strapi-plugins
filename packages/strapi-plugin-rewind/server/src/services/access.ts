@@ -1,7 +1,7 @@
 import type { Core } from '@strapi/strapi';
 import { errors } from '@strapi/utils';
 
-import type { FieldChange } from './diff';
+import type { FieldChange, ItemChange } from './diff';
 import type { RestorePreview } from './restore';
 import { FIELDS_TO_IGNORE } from './serializer';
 import type { RelationRef } from './serializer';
@@ -169,17 +169,20 @@ const access = ({ strapi }: { strapi: Core.Strapi }) => {
      */
     async restorableFields(version: any, preview: RestorePreview, userAbility: any) {
       const update = await this.check(version, 'update', userAbility);
-      const allowed = update.exists
-        ? update.allowed
-        : (await this.check(version, 'create', userAbility)).allowed;
-      if (!allowed) throw new errors.ForbiddenError('You may not edit this document.');
+      // Bringing a deleted entry back is creating one, down to its fields.
+      const access = update.exists ? update : await this.check(version, 'create', userAbility);
+      if (!access.allowed) throw new errors.ForbiddenError('You may not edit this document.');
 
-      const skipped = [...preview.unsupportedFields, ...preview.fieldsDropped];
+      const skipped = [
+        ...preview.unsupportedFields,
+        ...preview.fieldsDropped,
+        ...preview.managedElsewhere,
+      ];
       const relations = Object.keys(version.relations ?? {}).filter(
         (name) => !skipped.includes(name)
       );
       const fields = [...new Set([...preview.fieldsToRestore, ...relations])];
-      const forbidden = update.forbiddenFields(fields);
+      const forbidden = access.forbiddenFields(fields);
       if (forbidden.length > 0) {
         throw new errors.ForbiddenError(
           `This version contains fields you may not edit: ${forbidden.join(', ')}.`
@@ -195,15 +198,21 @@ const access = ({ strapi }: { strapi: Core.Strapi }) => {
       userAbility: any
     ): FieldChange[] {
       const forbidden = read.forbiddenFields(changes.map((change) => change.field));
-      return changes
-        .filter((change) => !forbidden.includes(change.field))
-        .map((change) => ({
-          ...change,
-          ...(change.linked && { linked: this.withoutPrivateLabels(change.linked, userAbility) }),
-          ...(change.unlinked && {
-            unlinked: this.withoutPrivateLabels(change.unlinked, userAbility),
-          }),
-        }));
+      // Links inside sections are named as well, however deep they are.
+      const visible = (change: FieldChange): FieldChange => ({
+        ...change,
+        ...(change.linked && { linked: this.withoutPrivateLabels(change.linked, userAbility) }),
+        ...(change.unlinked && {
+          unlinked: this.withoutPrivateLabels(change.unlinked, userAbility),
+        }),
+        ...(change.items && {
+          items: change.items.map((item: ItemChange) => ({
+            ...item,
+            changes: item.changes.map(visible),
+          })),
+        }),
+      });
+      return changes.filter((change) => !forbidden.includes(change.field)).map(visible);
     },
 
     /** A related entry is named only to somebody who may open its type. */

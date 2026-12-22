@@ -22,8 +22,20 @@ export interface RelationRef {
   label?: string;
 }
 
+/** One section of a dynamic zone, or one entry of a repeatable component. */
+export interface ItemChange {
+  kind: 'added' | 'removed' | 'changed' | 'moved';
+  component: string;
+  name: string;
+  title: string | null;
+  moved: boolean;
+  changes: FieldChange[];
+}
+
 export interface FieldChange {
   field: string;
+  /** What the Content Manager calls the field, when somebody renamed it. */
+  label?: string;
   type: string;
   /** Set when the attribute is a custom field; more specific than `type`. */
   customField?: string;
@@ -33,6 +45,8 @@ export interface FieldChange {
   spans?: DiffSpan[];
   linked?: RelationRef[];
   unlinked?: RelationRef[];
+  /** Components and dynamic zones - what happened to each entry in them. */
+  items?: ItemChange[];
 }
 
 export type DiffRenderer = React.ComponentType<{ change: FieldChange }>;

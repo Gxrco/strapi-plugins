@@ -17,6 +17,17 @@ export default {
       },
       [
         {
+          id: `${PLUGIN_ID}-deleted`,
+          to: `/settings/${PLUGIN_ID}/deleted`,
+          intlLabel: { id: `${PLUGIN_ID}.settings.deleted`, defaultMessage: 'Deleted entries' },
+          Component: async () => {
+            const { DeletedPage } = await import('./pages/DeletedPage');
+            return { default: DeletedPage };
+          },
+          // The server answers with what each person may create, entry by entry.
+          permissions: [],
+        },
+        {
           id: `${PLUGIN_ID}-activity`,
           to: `/settings/${PLUGIN_ID}/activity`,
           intlLabel: { id: `${PLUGIN_ID}.settings.activity`, defaultMessage: 'Activity log' },

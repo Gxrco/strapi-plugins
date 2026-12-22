@@ -20,10 +20,11 @@ const TRACKED_ACTIONS: Origin[] = [
   'publish',
   'unpublish',
   'discardDraft',
+  'delete',
 ];
 
 interface PluginConfig {
-  contentTypes: string[];
+  contentTypes: string[] | '*';
   trackApiWrites: boolean;
   retention?: { enabled?: boolean };
   cron?: string;
@@ -56,7 +57,8 @@ const bootstrap = async ({ strapi }: { strapi: Core.Strapi }) => {
   );
 
   scheduleThinning(strapi, config);
-  registerMcpTools(strapi, config.contentTypes);
+  const tracked = trackedTypes(strapi, config.contentTypes);
+  registerMcpTools(strapi, tracked);
 
   const service = () => strapi.plugin('rewind').service('snapshot');
   const activity = () => strapi.plugin('rewind').service('activity');
@@ -73,7 +75,7 @@ const bootstrap = async ({ strapi }: { strapi: Core.Strapi }) => {
 
     const uid: string = context.contentType?.uid ?? context.uid ?? '';
     if (!uid.startsWith('api::')) return false;
-    if (!config.contentTypes.includes(uid)) return false;
+    if (!tracked.includes(uid)) return false;
 
     // A restore writes through the Document Service like anything else. Left
     // alone it would record itself as an ordinary edit, on top of the version
@@ -116,10 +118,12 @@ const bootstrap = async ({ strapi }: { strapi: Core.Strapi }) => {
 
     const locale: string | null = context.params?.locale ?? null;
 
-    // The only state `discardDraft` leaves behind is the published one it
-    // reverted to. The work it threw away has to be read before it runs.
-    const before =
-      capture && context.action === 'discardDraft' && context.params?.documentId
+    // Discarding and deleting destroy what is worth keeping, so that is read
+    // before they run. An edit is read too, in case no version holds what it is
+    // about to replace.
+    const destroys = ['discardDraft', 'delete'].includes(context.action);
+    const rows =
+      capture && (destroys || context.action === 'update') && context.params?.documentId
         ? await service().readRows(uid, context.params.documentId, [locale])
         : null;
 
@@ -156,7 +160,8 @@ const bootstrap = async ({ strapi }: { strapi: Core.Strapi }) => {
           relatedDocumentId,
           locale,
           origin: context.action as Origin,
-          before,
+          before: destroys ? rows : null,
+          prior: destroys ? null : rows,
         });
       }
       if (event) buffer.events.push(event);
@@ -223,6 +228,22 @@ const createIndexes = async (strapi: Core.Strapi): Promise<void> => {
       );
     }
   }
+};
+
+/**
+ * The content types to version. A name that matches nothing is said out loud:
+ * a typo would otherwise be found out on the day somebody needs the history.
+ */
+const trackedTypes = (strapi: Core.Strapi, configured: string[] | '*'): string[] => {
+  if (configured === '*') {
+    return Object.keys(strapi.contentTypes).filter((uid) => uid.startsWith('api::'));
+  }
+  for (const uid of configured) {
+    if (!strapi.contentTypes[uid as never]) {
+      strapi.log.warn(`[rewind] config.contentTypes names "${uid}", which does not exist`);
+    }
+  }
+  return configured;
 };
 
 export default bootstrap;

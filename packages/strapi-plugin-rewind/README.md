@@ -67,6 +67,44 @@ history code is MIT-licensed and was read while working out what the problem
 actually is - the way you would read any open-source implementation before
 writing your own - but the code here is written for this plugin.
 
+## About this fork
+
+A fork of [`@qkix/strapi-plugin-rewind`](https://github.com/qkix/strapi-plugins/tree/main/packages/strapi-plugin-rewind)
+0.6.0 by qkix (MIT), for sites whose pages are built from sections. It keeps the
+plugin's name, tables and settings, so going back to the original needs no
+migration. It is not published to npm: see [Installing the fork](#installing-the-fork).
+
+What it changes:
+
+- **Sections are restored safely.** A deleted image or entry, or a section, field
+  or option the model no longer has, used to fail the whole restore without
+  warning. It is now named in the preview and left out.
+- **Restoring an entry does not take others from it.** The far side of a
+  relation ("the exams of this area") belongs to the other entries. It is no
+  longer versioned or written back from this one.
+- **Deleted entries can be recovered**, under their old id, from
+  **Settings > Rewind > Deleted entries**. Recovering asks for permission to
+  create, not to update.
+- **The state before an edit is always kept**: content older than the plugin,
+  written by a script, or put there by a restore.
+- **Tidying up never removes the newest version** of an entry.
+- **Passwords are never copied into a version.**
+- **Sections are compared one by one**: added, removed, moved or changed, and in
+  which field, under the names the Content Manager shows.
+- **Restoring is blocked while the form has unsaved changes**, which it would lose.
+- `contentTypes: '*'` versions every type, and an unknown name logs a warning.
+- The panel is available in Spanish.
+
+### Installing the fork
+
+```bash
+pnpm install --filter '@qkix/strapi-plugin-rewind...'
+cd packages/strapi-plugin-rewind
+pnpm build && pnpm test && pnpm pack
+```
+
+Copy the `.tgz` into the project and install it with `npm install ./path/to/file.tgz`.
+
 ## Install
 
 ```bash
@@ -92,8 +130,8 @@ the first disk alert.
 
 ## What gets recorded
 
-Six actions on a tracked content type: `create`, `update`, `clone`, `publish`,
-`unpublish` and `discardDraft`. Each version stores the document's content, its
+Seven actions on a tracked content type: `create`, `update`, `clone`, `publish`,
+`unpublish`, `discardDraft` and `delete`. Each version stores the document's content, its
 relations, and a snapshot of the schema at the time - the last of which is what
 lets a restore tell "this field was empty" apart from "this field did not exist
 yet".
@@ -318,7 +356,7 @@ edit, without `trackApiWrites`.
 
 | Option                      | Default       | Meaning                                                                                                                                                                                                         |
 | --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `contentTypes`              | `[]`          | Which content types to version. Empty means none.                                                                                                                                                               |
+| `contentTypes`              | `[]`          | Which content types to version. Empty means none, `'*'` means all.                                                                                                                                              |
 | `trackApiWrites`            | `false`       | Also version writes from REST, GraphQL and your own code. `userId` is null for those. Edits made in the Content Manager, by an AI client through Strapi's MCP server, or with Phrasebook, are always versioned. |
 | `retention.enabled`         | `true`        | Thin old versions on a schedule. `false` keeps everything forever and leaves the table to you.                                                                                                                  |
 | `retention.keepAllDays`     | `7`           | Keep every version this many days back.                                                                                                                                                                         |
@@ -341,6 +379,12 @@ day for a month, one a week after that, plus every publish and every pin.
 ## Limits
 
 Worth knowing before you install it, not after:
+
+- **It is not a backup.** Versions live in the same database as the content.
+- **A deletion is not an erasure.** The last version of a deleted entry is kept
+  for good. To erase personal data, delete its rows in `rewind_versions` too.
+- **A link that only one entry can hold is taken from whoever holds it now**
+  when a restore puts it back, as it is when an editor picks it by hand.
 
 - **Polymorphic relations are skipped**, and reported as unsupported in the
   restore preview rather than silently mangled.

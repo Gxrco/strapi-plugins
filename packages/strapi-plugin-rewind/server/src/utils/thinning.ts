@@ -40,7 +40,14 @@ export interface PrunableVersion {
  * that is technically continuous and practically useless - "the version I
  * published" is exactly what someone comes back for a year later.
  */
-const ANCHOR_ORIGINS = new Set(['publish', 'unpublish', 'discardDraft', 'restore']);
+const ANCHOR_ORIGINS = new Set([
+  'publish',
+  'unpublish',
+  'discardDraft',
+  'restore',
+  'delete',
+  'baseline',
+]);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -79,10 +86,13 @@ export const selectExpendable = (
 
   // Newest first, so the first version seen in a bucket is the one that stays.
   const ordered = [...versions].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.id - a.id
   );
 
-  for (const version of ordered) {
+  for (const [index, version] of ordered.entries()) {
+    // The newest version is never old news: for an entry nobody has touched in
+    // years, or one that was deleted, it is the only copy there is.
+    const isNewest = index === 0;
     if (version.pinned) continue;
     if (policy.keepAnchors && ANCHOR_ORIGINS.has(version.origin)) continue;
 
@@ -91,7 +101,7 @@ export const selectExpendable = (
 
     // Past the ceiling nothing ordinary survives, whichever bucket it is in.
     if (age > policy.maxAgeDays) {
-      expendable.push(version.id);
+      if (!isNewest) expendable.push(version.id);
       continue;
     }
 

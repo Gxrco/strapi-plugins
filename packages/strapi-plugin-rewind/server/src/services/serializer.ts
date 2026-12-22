@@ -95,7 +95,45 @@ export const isMorphRelation = (attribute: Attribute): boolean =>
     .startsWith('morph');
 
 /** Media is a relation to one particular content type, and always has been. */
+/**
+ * The far side of a relation that is edited from the other entry.
+ *
+ * An area does not own its exams: each exam says which area it is in. Writing
+ * the list back from the area would take away every exam added since, and pull
+ * back every one that moved, without either exam having a version of it. So it
+ * is not part of the area's history - it is part of each exam's.
+ */
+export const isManagedElsewhere = (attribute: Attribute): boolean =>
+  attribute?.type === 'relation' &&
+  Boolean(attribute.mappedBy) &&
+  ['oneToOne', 'oneToMany'].includes(attribute.relation);
+
+/**
+ * What a version leaves out. A password is one of them: a copy of its hash in
+ * every version is one more place to steal it from, and restoring it would
+ * quietly bring back a password somebody had changed.
+ */
+export const isUnversioned = (attribute: Attribute): boolean =>
+  isMorphRelation(attribute) || isManagedElsewhere(attribute) || attribute?.type === 'password';
+
 export const MEDIA_UID = 'plugin::upload.file';
+
+/**
+ * Where a link inside a section keeps the name of its target.
+ *
+ * Top-level links have a list of their own to carry a name in. Inside a section
+ * the link is part of the content, so the name sits beside its id under a key
+ * no content can have, and `hashable` leaves it out.
+ */
+export const LABEL_KEY = '__label';
+
+/** JSON of a value without the names recorded in it - see `withoutLabels`. */
+export const hashable = (value: unknown): string =>
+  JSON.stringify(value, (key, nested) => (key === LABEL_KEY ? undefined : nested)) ?? '';
+
+/** The same content without the names of what it links to. */
+export const withoutNestedLabels = <T>(value: T): T =>
+  value === undefined ? value : (JSON.parse(hashable(value)) as T);
 
 /** The field to read a target's name from, per target uid. */
 export type LabelFields = Map<string, string>;
@@ -146,12 +184,21 @@ export const labelFieldsFor = async (
     if (candidate) fields.set(targetUid, candidate);
   };
 
-  for (const attribute of Object.values(getModel(strapi, uid).attributes)) {
-    if (attribute?.type === 'media') await resolve(MEDIA_UID);
-    else if (attribute?.type === 'relation' && !isMorphRelation(attribute)) {
-      await resolve(attribute.target);
+  const visited = new Set<string>();
+  const visit = async (modelUid: string) => {
+    if (visited.has(modelUid)) return;
+    visited.add(modelUid);
+    for (const attribute of Object.values(getModel(strapi, modelUid).attributes)) {
+      if (attribute?.type === 'media') await resolve(MEDIA_UID);
+      else if (attribute?.type === 'relation' && !isMorphRelation(attribute)) {
+        await resolve(attribute.target);
+      } else if (attribute?.type === 'component') await visit(attribute.component);
+      else if (attribute?.type === 'dynamiczone') {
+        for (const componentUid of attribute.components ?? []) await visit(componentUid);
+      }
     }
-  }
+  };
+  await visit(uid);
 
   return fields;
 };
@@ -186,7 +233,7 @@ const componentFields = (strapi: Core.Strapi, componentUid: string): string[] =>
   Object.entries(getModel(strapi, componentUid).attributes)
     .filter(
       ([, attribute]: [string, Attribute]) =>
-        !['relation', 'media', 'component', 'dynamiczone'].includes(attribute.type)
+        !['relation', 'media', 'component', 'dynamiczone', 'password'].includes(attribute.type)
     )
     .map(([name]) => name);
 
@@ -217,7 +264,7 @@ export const buildDeepPopulate = (
     (acc: Record<string, unknown>, [name, attribute]: [string, Attribute]) => {
       switch (attribute.type) {
         case 'relation': {
-          if (isMorphRelation(attribute)) break;
+          if (isUnversioned(attribute)) break;
           // Only what identifies the target, plus what it is called - never the
           // target itself.
           acc[name] = {
@@ -236,7 +283,12 @@ export const buildDeepPopulate = (
         }
         case 'component': {
           acc[name] = {
-            populate: buildDeepPopulate(strapi, attribute.component, useDatabaseSyntax),
+            populate: buildDeepPopulate(
+              strapi,
+              attribute.component,
+              useDatabaseSyntax,
+              labelFields
+            ),
             [fieldSelector]: componentFields(strapi, attribute.component),
           };
           break;
@@ -246,7 +298,7 @@ export const buildDeepPopulate = (
             on: (attribute.components ?? []).reduce(
               (fragments: Record<string, unknown>, componentUid: string) => {
                 fragments[componentUid] = {
-                  populate: buildDeepPopulate(strapi, componentUid, useDatabaseSyntax),
+                  populate: buildDeepPopulate(strapi, componentUid, useDatabaseSyntax, labelFields),
                   [fieldSelector]: componentFields(strapi, componentUid),
                 };
                 return fragments;
@@ -355,9 +407,9 @@ export const split = (
 
   for (const [name, value] of Object.entries(content)) {
     const attribute = attributes[name];
+    if (attribute && isUnversioned(attribute)) continue;
 
     if (attribute && isRelationLike(attribute)) {
-      if (isMorphRelation(attribute)) continue;
       const targetUid = attribute.type === 'media' ? MEDIA_UID : attribute.target;
       relations[name] = toRefs(
         value,
@@ -368,19 +420,42 @@ export const split = (
       continue;
     }
 
-    data[name] = attribute ? stripComponentIds(strapi, attribute, value) : value;
+    data[name] = attribute ? cleanValue(strapi, attribute, value, labelFields) : value;
   }
 
   return { data, relations, schemaSnapshot: buildSchemaSnapshot(strapi, uid) };
 };
 
 /** Walks components and dynamic zones removing `id`, recursively. */
-const stripComponentIds = (strapi: Core.Strapi, attribute: Attribute, value: unknown): unknown => {
+/** A link inside a section: what it points at and what that is called. */
+const nestedRef = (attribute: Attribute, entry: any, labelFields?: LabelFields) => {
+  const isMedia = attribute.type === 'media';
+  const targetUid = isMedia ? MEDIA_UID : attribute.target;
+  const [ref] = toRefs(entry, targetUid, isMedia, labelFields?.get(targetUid));
+  if (!ref) return null;
+  return {
+    ...(isMedia ? { id: ref.id } : { documentId: ref.documentId, locale: ref.locale }),
+    ...(ref.label ? { [LABEL_KEY]: ref.label } : {}),
+  };
+};
+
+const cleanValue = (
+  strapi: Core.Strapi,
+  attribute: Attribute,
+  value: unknown,
+  labelFields?: LabelFields
+): unknown => {
   if (value == null) return value;
+
+  if (isRelationLike(attribute)) {
+    return Array.isArray(value)
+      ? value.map((entry) => nestedRef(attribute, entry, labelFields))
+      : nestedRef(attribute, value, labelFields);
+  }
 
   if (attribute.type === 'component') {
     const clean = (entry: Record<string, unknown>) =>
-      cleanComponent(strapi, attribute.component, entry);
+      cleanComponent(strapi, attribute.component, entry, labelFields);
     return Array.isArray(value)
       ? value.map((entry) => clean(entry as Record<string, unknown>))
       : clean(value as Record<string, unknown>);
@@ -389,7 +464,7 @@ const stripComponentIds = (strapi: Core.Strapi, attribute: Attribute, value: unk
   if (attribute.type === 'dynamiczone' && Array.isArray(value)) {
     return value.map((entry) => {
       const record = entry as Record<string, unknown>;
-      return cleanComponent(strapi, record.__component as string, record);
+      return cleanComponent(strapi, record.__component as string, record, labelFields);
     });
   }
 
@@ -399,7 +474,8 @@ const stripComponentIds = (strapi: Core.Strapi, attribute: Attribute, value: unk
 const cleanComponent = (
   strapi: Core.Strapi,
   componentUid: string,
-  entry: Record<string, unknown>
+  entry: Record<string, unknown>,
+  labelFields?: LabelFields
 ): Record<string, unknown> => {
   if (!entry || !componentUid) return entry;
 
@@ -409,7 +485,8 @@ const cleanComponent = (
   for (const [name, value] of Object.entries(entry)) {
     if (name === 'id') continue;
     const attribute = attributes[name];
-    result[name] = attribute ? stripComponentIds(strapi, attribute, value) : value;
+    if (attribute && isUnversioned(attribute)) continue;
+    result[name] = attribute ? cleanValue(strapi, attribute, value, labelFields) : value;
   }
 
   return result;

@@ -172,7 +172,9 @@ describe('writes through the MCP server', () => {
     });
     await callTool('publish_article', { documentId: article.documentId });
 
+    // Written by code, so the first version is what the agent found there.
     expect((await versions()).map((row: { origin: string }) => row.origin)).toEqual([
+      'baseline',
       'update',
       'publish',
     ]);

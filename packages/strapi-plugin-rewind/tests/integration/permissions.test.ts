@@ -17,7 +17,7 @@ const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const UID = 'api::article.article';
 const PERSON = 'api::person.person';
 const VERSION_UID = 'plugin::rewind.version';
-const FIELDS = ['title', 'notes', 'author'];
+const FIELDS = ['title', 'notes', 'author', 'sections'];
 
 let app: TestStrapiInstance;
 let server: http.Server;
@@ -50,6 +50,12 @@ const title = async (locale = 'en') =>
 beforeAll(async () => {
   const localized = { i18n: { localized: true } };
   app = await createTestStrapi({
+    components: {
+      'blocks.quote': {
+        info: { displayName: 'Quote' },
+        attributes: { by: { type: 'relation', relation: 'oneToOne', target: PERSON } },
+      },
+    },
     contentTypes: {
       article: {
         info: { singularName: 'article', pluralName: 'articles', displayName: 'Article' },
@@ -59,6 +65,11 @@ beforeAll(async () => {
           title: { type: 'string', pluginOptions: localized },
           notes: { type: 'string', pluginOptions: localized },
           author: { type: 'relation', relation: 'oneToOne', target: PERSON },
+          sections: {
+            type: 'dynamiczone',
+            components: ['blocks.quote'],
+            pluginOptions: localized,
+          },
         },
       },
       person: {
@@ -101,6 +112,7 @@ beforeAll(async () => {
     nobody: [],
     reader: [on('read'), people],
     editor: [on('read'), on('update'), people],
+    creator: [on('read'), on('create'), people],
     english: [on('read', FIELDS, ['en']), on('update', FIELDS, ['en'])],
     noNotes: [on('read', ['title', 'author']), on('update', ['title', 'author'])],
     ownOnly: [on('read', FIELDS, ['en', 'pl'], ['admin::is-creator'])],
@@ -190,6 +202,59 @@ describe('reading', () => {
       expect(JSON.stringify(body)).not.toContain('Private');
       expect(JSON.stringify(body)).not.toContain('Ada');
     }
+  });
+});
+
+describe('links inside sections', () => {
+  it('are named only to somebody who may open the entry they point at', async () => {
+    const { strapi } = app;
+    const quoted = await strapi.documents(PERSON).create({ data: { name: 'Grace' } });
+    await strapi.documents(UID).update({
+      documentId,
+      data: { sections: [{ __component: 'blocks.quote', by: quoted.documentId }] },
+    } as never);
+    await settle();
+    const last = await strapi.db
+      .query(VERSION_UID)
+      .findOne({ where: { origin: 'update' }, orderBy: { id: 'desc' } });
+
+    const diff = await request('reader', 'GET', `/${last.id}/diff`);
+    expect(diff.body.data.changes[0].items[0]).toMatchObject({ kind: 'added', name: 'Quote' });
+
+    await strapi.documents(PERSON).delete({ documentId: quoted.documentId });
+    const preview = await request('editor', 'GET', `/${last.id}/preview`);
+    expect(preview.body.data.brokenRelations).toMatchObject([{ label: 'Grace' }]);
+    for (const route of ['', '/diff', '/preview']) {
+      const answer = await request('english', 'GET', `/${last.id}${route}`);
+      expect(answer.status).toBe(200);
+      expect(JSON.stringify(answer.body)).not.toContain('Grace');
+    }
+  });
+});
+
+describe('deleted entries', () => {
+  const gone = async (who: string) => (await request(who, 'GET', '/../deleted')).body.data;
+
+  it('are offered only to somebody who may create them, and come back', async () => {
+    expect(await gone('creator')).toEqual([]);
+    await app.strapi.documents(UID).delete({ documentId, locale: '*' });
+    await settle();
+
+    for (const who of ['nobody', 'ownOnly', 'reader', 'editor'])
+      expect(await gone(who)).toEqual([]);
+    const entries = await gone('creator');
+    expect(entries.map((entry: any) => entry.locale).sort()).toEqual(['en', 'pl']);
+
+    const english = entries.find((entry: any) => entry.locale === 'en');
+    expect(english).toMatchObject({ label: 'Second', contentTypeName: 'Article' });
+    expect((await request('creator', 'POST', `/${english.id}/restore`)).status).toBe(200);
+    expect(await title()).toBe('Second');
+
+    const polishEntry = (await gone('creator'))[0];
+    expect((await request('creator', 'POST', `/${polishEntry.id}/restore`)).status).toBe(200);
+    expect(await title('pl')).toBe('Po polsku');
+    expect(await title()).toBe('Second');
+    expect(await gone('creator')).toEqual([]);
   });
 });
 

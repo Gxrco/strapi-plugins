@@ -3,15 +3,26 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { NewEvent } from '../activity/types';
 
 export type Origin =
-  'create' | 'update' | 'clone' | 'publish' | 'unpublish' | 'discardDraft' | 'restore';
+  | 'create'
+  | 'update'
+  | 'clone'
+  | 'publish'
+  | 'unpublish'
+  | 'discardDraft'
+  | 'restore'
+  | 'delete'
+  /** The state an edit replaced, when no version held it yet. */
+  | 'baseline';
 
 export interface SnapshotIntent {
   uid: string;
   relatedDocumentId: string;
   locale: string | null;
   origin: Origin;
-  /** Rows read before the action ran. Only `discardDraft` needs these. */
+  /** Rows to record instead of the current ones, for actions that destroy them. */
   before: Record<string, unknown>[] | null;
+  /** Rows as they were before an edit, recorded only if no version holds them. */
+  prior?: Record<string, unknown>[] | null;
 }
 
 /**
@@ -21,6 +32,7 @@ export interface SnapshotIntent {
  * pair records a single `publish` version rather than two.
  */
 const ORIGIN_PRIORITY: Origin[] = [
+  'delete',
   'restore',
   'publish',
   'unpublish',
@@ -28,6 +40,7 @@ const ORIGIN_PRIORITY: Origin[] = [
   'clone',
   'create',
   'update',
+  'baseline',
 ];
 
 /**
@@ -71,7 +84,7 @@ export const coalesce = (intents: SnapshotIntent[]): SnapshotIntent[] => {
   const byDocument = new Map<string, SnapshotIntent>();
 
   for (const intent of intents) {
-    const key = `${intent.uid}:${intent.relatedDocumentId}:${intent.locale ?? ''}`;
+    const key = `${intent.uid}:${intent.relatedDocumentId}:${String(intent.locale ?? '')}`;
     const current = byDocument.get(key);
 
     if (!current) {
@@ -87,6 +100,9 @@ export const coalesce = (intents: SnapshotIntent[]): SnapshotIntent[] => {
       // captured - losing them would lose the only copy of that state.
       ...(isBetter ? intent : current),
       before: current.before ?? intent.before,
+      // The first one: later edits in a transaction start from unsaved states,
+      // and so does every edit of an entry the transaction itself created.
+      prior: ['create', 'clone'].includes(current.origin) ? null : (current.prior ?? intent.prior),
     });
   }
 
