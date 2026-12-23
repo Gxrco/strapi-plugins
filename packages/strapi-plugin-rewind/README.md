@@ -91,6 +91,7 @@ What it changes:
 - **Passwords are never copied into a version.**
 - **Sections are compared one by one**: added, removed, moved or changed, and in
   which field, under the names the Content Manager shows.
+- **Single types have the panel too.** They had versions but no way to see them.
 - **Restoring is blocked while the form has unsaved changes**, which it would lose.
 - `contentTypes: '*'` versions every type, and an unknown name logs a warning.
 - The panel is available in Spanish.

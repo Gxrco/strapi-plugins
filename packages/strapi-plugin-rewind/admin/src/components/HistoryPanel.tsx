@@ -378,15 +378,17 @@ const PanelContent = ({
  */
 export const HistoryPanel = ({
   model,
-  documentId,
+  documentId: openedId,
   document,
 }: {
   model: string;
   documentId?: string;
-  document?: { updatedAt?: string };
+  document?: { documentId?: string; updatedAt?: string };
 }) => {
   // Strapi renders this as a component, so it may use hooks like one.
   const text = useText();
+  // A single type is opened by its name alone, so only its document has the id.
+  const documentId = openedId ?? document?.documentId;
   if (!documentId) return null;
 
   return {
